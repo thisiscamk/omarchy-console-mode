@@ -1,0 +1,6 @@
+#!/bin/bash
+# Toggle stay-awake mode (prevents omarchy-powerd from blanking the screen on idle).
+# Usage: awake [toggle|on|off|status|--apply]
+set -euo pipefail
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$dir/pwr" awake "$@"

@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- omarchy-console-session -->
+<labwc_config>
+  <!-- Minimal single-user-style console session for Omarchy-A on iPad Air 1.
+       No boot splash cover (startupSignal=no), no overview, no Quickshell dock,
+       no window decorations. Touchscreen output mapping is inherited from
+       arch-ipad-login-session's XDG_CONFIG_DIRS fragment. -->
+  <core>
+    <hideCursorUntilPointerInput>yes</hideCursorUntilPointerInput>
+    <startupFade>no</startupFade>
+    <startupSignal>no</startupSignal>
+  </core>
+
+  <theme>
+    <cornerRadius>0</cornerRadius>
+    <dropShadows>no</dropShadows>
+    <maximizedDecoration>none</maximizedDecoration>
+  </theme>
+
+  <windowRules>
+    <!-- Borderless maximized windows automatically tile above wvkbd's
+         exclusive bottom layer-shell zone and expand when kbd hides. -->
+    <windowRule identifier="*" serverDecoration="no">
+      <action name="Maximize" />
+    </windowRule>
+  </windowRules>
+
+  <keyboard>
+    <default />
+    <keybind key="A-W-h">
+      <action name="HideCursor" />
+    </keybind>
+
+    <!-- Physical iPad volume buttons: dispatched through `pwr hw-key` so they
+         control brightness or volume according to `~/.config/omarchy-console/config`. -->
+    <keybind key="XF86AudioRaiseVolume" allowWhenLocked="yes">
+      <action name="Execute" command="@BIN_DIR@/pwr hw-key up" />
+    </keybind>
+    <keybind key="XF86AudioLowerVolume" allowWhenLocked="yes">
+      <action name="Execute" command="@BIN_DIR@/pwr hw-key down" />
+    </keybind>
+    <keybind key="XF86AudioMute" allowWhenLocked="yes">
+      <action name="Execute" command="@BIN_DIR@/pwr vol mute" />
+    </keybind>
+
+    <!-- Keep Home key from reaching focused terminal apps; omarchy-powerd
+         handles wake-from-dark directly on gpio-keys. -->
+    <keybind key="XF86HomePage">
+      <action name="Execute" command="/usr/bin/true" />
+    </keybind>
+
+    <!-- Optional hardware-keyboard convenience bindings -->
+    <keybind key="W-Return">
+      <action name="Execute" command="@BIN_DIR@/omarchy-console-terminal --once" />
+    </keybind>
+    <keybind key="W-k">
+      <action name="Execute" command="@BIN_DIR@/kbd toggle" />
+    </keybind>
+    <keybind key="W-r">
+      <action name="Execute" command="@BIN_DIR@/orient next" />
+    </keybind>
+    <keybind key="XF86MonBrightnessUp">
+      <action name="Execute" command="@BIN_DIR@/pwr brightness +5%" />
+    </keybind>
+    <keybind key="XF86MonBrightnessDown">
+      <action name="Execute" command="@BIN_DIR@/pwr brightness -5%" />
+    </keybind>
+  </keyboard>
+
+  <!-- Bottom-edge swipe safety net: if the OSK is ever hidden without a
+       physical keyboard attached, swiping up from the bottom restores it. -->
+  <touch mouseEmulation="no"
+    bottomSwipeCommand="@BIN_DIR@/kbd show"
+    bottomSwipeOverview="no" />
+
+  <snapping>
+    <topMaximize>no</topMaximize>
+  </snapping>
+</labwc_config>

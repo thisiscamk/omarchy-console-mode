@@ -1,0 +1,45 @@
+#!/bin/bash
+# omarchy-console-session
+# Minimal single-user-style console session autostart for Labwc on Omarchy-A.
+# No Quickshell, no PIN lock screen, no wallpaper, no accelerometer rotation.
+
+export PATH="@BIN_DIR@:$HOME/.local/bin:/usr/local/bin:/usr/bin"
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+export OMARCHY_CONSOLE_MODE=1
+
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+logdir="$runtime/omarchy-console"
+mkdir -p "$logdir"
+
+# Hide pointer cursor until real mouse input arrives.
+if [ -x /usr/libexec/omarchy-wtype ]; then
+  /usr/libexec/omarchy-wtype -M alt -M logo h -m logo -m alt >"$logdir/cursor.log" 2>&1 || true
+fi
+
+# Let systemd user services see the active Wayland session.
+systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE \
+  >"$logdir/user-env.log" 2>&1 || true
+
+# Apply native panel scale (2x on iPad Air 1 1536x2048) before mapping UI.
+if [ -x /usr/libexec/arch-ipad-scale-output ]; then
+  /usr/libexec/arch-ipad-scale-output >"$logdir/scale.log" 2>&1 || true
+fi
+
+# Apply saved orientation (default: landscape / 90). No accelerometer daemon.
+"@BIN_DIR@/orient" --apply >"$logdir/orient.log" 2>&1 || true
+
+# Apply saved awake-mode preference to omarchy-powerd (if enabled).
+"@BIN_DIR@/awake" --apply >"$logdir/awake.log" 2>&1 || true
+
+# Provide Omarchy's shell IPC lock shim so omarchy-powerd can blank/wake the
+# screen instantly on Power/Home button presses without a PIN lock screen.
+"@BIN_DIR@/omarchy-console-lockshim" >"$logdir/lockshim.log" 2>&1 &
+
+# Start the on-screen keyboard hidden first, launch the terminal, then show the
+# keyboard so labwc applies its exclusive bottom zone to foot immediately.
+"@BIN_DIR@/kbd" start --hidden >"$logdir/kbd.log" 2>&1 || true
+
+# Start and supervise the borderless maximized console terminal above the OSK.
+"@BIN_DIR@/omarchy-console-terminal" >"$logdir/terminal.log" 2>&1 &
+
+(sleep 0.6; "@BIN_DIR@/kbd" show >>"$logdir/kbd.log" 2>&1 || true) &

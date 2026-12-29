@@ -1,0 +1,47 @@
+#!/bin/bash
+# Main CLI entrypoint for the system-packaged omarchy-console-mode.
+# Dispatches session switching and console utilities without polluting /usr/bin
+# with generic short names like `wifi` or `pwr`.
+#
+# Usage:
+#   omarchy-console console|desktop|toggle|status [--no-restart]
+#   omarchy-console wifi|pwr|orient|kbd|awake [args...]
+set -euo pipefail
+
+libexec="${OMARCHY_CONSOLE_LIBEXEC:-/usr/lib/omarchy-console}"
+if [ ! -d "$libexec" ]; then
+  libexec="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+cmd="${1:-status}"
+case "$cmd" in
+  console|desktop|toggle|status)
+    exec "$libexec/session-mode" "$@"
+    ;;
+  wifi|pwr|orient|kbd|awake|session-mode)
+    shift
+    exec "$libexec/$cmd" "$@"
+    ;;
+  -h|--help|help)
+    cat <<'USAGE'
+Usage: omarchy-console <command> [args...]
+
+Session switching:
+  console [--no-restart]   Switch to minimal single-user-style console mode
+  desktop [--no-restart]   Restore stock Omarchy-A desktop
+  toggle  [--no-restart]   Flip between console and desktop modes
+  status                   Show active session mode and backup state
+
+Console tools (also directly on PATH inside console mode):
+  wifi   [args...]         Text-based Wi-Fi manager (nmcli)
+  pwr    [args...]         Battery, brightness, volume, keys, power actions
+  orient [args...]         Manual display rotation and scale (wlr-randr)
+  kbd    [args...]         On-screen keyboard control (wvkbd)
+  awake  [args...]         Toggle stay-awake mode (stop idle screen blanking)
+USAGE
+    ;;
+  *)
+    echo "omarchy-console: unknown command: $cmd (try 'omarchy-console --help')" >&2
+    exit 2
+    ;;
+esac

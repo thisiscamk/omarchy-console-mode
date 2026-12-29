@@ -1,0 +1,82 @@
+#!/bin/bash
+# Supervises the borderless fullscreen-maximized console terminal in Labwc.
+# If the user exits bash, immediately respawns a clean shell (single-user feel)
+# until the Labwc compositor exits.
+set -u
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PATH="$script_dir:$HOME/.local/bin:/usr/local/bin:/usr/bin"
+export OMARCHY_CONSOLE_MODE=1
+
+user_cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-console"
+sys_cfg_dir="${OMARCHY_CONSOLE_SYS_DIR:-/usr/share/omarchy-console}"
+
+pick_cfg() {
+  if [ -r "$user_cfg_dir/$1" ]; then
+    printf '%s\n' "$user_cfg_dir/$1"
+  elif [ -r "$sys_cfg_dir/$1" ]; then
+    printf '%s\n' "$sys_cfg_dir/$1"
+  fi
+}
+
+foot_cfg="$(pick_cfg foot.ini)"
+bash_rc="$(pick_cfg bashrc-console)"
+foot_bin="${FOOT_BIN:-foot}"
+kbd_bin="$script_dir/kbd"
+
+run_once() {
+  local args=()
+  if [ -n "$foot_cfg" ] && [ -r "$foot_cfg" ]; then
+    args+=(-c "$foot_cfg")
+  fi
+  # Re-assert wvkbd's exclusive bottom zone right after foot maps so foot
+  # fits above the on-screen keyboard instead of extending behind it.
+  if [ -x "$kbd_bin" ]; then
+    (sleep 1.2; "$kbd_bin" refit >/dev/null 2>&1 || true) &
+  fi
+  if [ -n "$bash_rc" ] && [ -r "$bash_rc" ]; then
+    "$foot_bin" "${args[@]}" -- bash --rcfile "$bash_rc" -i
+  else
+    "$foot_bin" "${args[@]}" -- bash -l
+  fi
+}
+
+if [ "${1:-}" = "--once" ]; then
+  exec bash -c '
+    foot_bin="$1"; foot_cfg="$2"; bash_rc="$3"
+    args=()
+    [ -r "$foot_cfg" ] && args+=(-c "$foot_cfg")
+    if [ -r "$bash_rc" ]; then
+      exec "$foot_bin" "${args[@]}" -- bash --rcfile "$bash_rc" -i
+    fi
+    exec "$foot_bin" "${args[@]}" -- bash -l
+  ' _ "$foot_bin" "$foot_cfg" "$bash_rc"
+fi
+
+parent="${LABWC_PID:-0}"
+fast_exits=0
+
+while :; do
+  if [ "$parent" -gt 0 ] 2>/dev/null && ! kill -0 "$parent" 2>/dev/null; then
+    exit 0
+  fi
+  started=$SECONDS
+  run_once
+  if [ "$parent" -gt 0 ] 2>/dev/null && ! kill -0 "$parent" 2>/dev/null; then
+    exit 0
+  fi
+  elapsed=$((SECONDS - started))
+  if [ "$elapsed" -lt 2 ]; then
+    fast_exits=$((fast_exits + 1))
+    if [ "$fast_exits" -ge 5 ]; then
+      echo "omarchy-console-terminal: foot exited too quickly 5 times; backing off 5s" >&2
+      sleep 5
+      fast_exits=0
+    else
+      sleep 0.5
+    fi
+  else
+    fast_exits=0
+    sleep 0.2
+  fi
+done

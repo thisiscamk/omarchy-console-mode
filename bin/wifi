@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Text-based Wi-Fi manager for Omarchy-A console mode (wraps nmcli/ip/iw).
+
+Usage:
+  wifi                          Interactive plain-text menu
+  wifi status [--oneline]       Show current Wi-Fi status
+  wifi scan | list              Scan and list visible Wi-Fi networks
+  wifi connect <SSID> [PASS]    Connect to a Wi-Fi network
+  wifi disconnect               Disconnect active Wi-Fi interface
+  wifi saved                    List saved Wi-Fi connection profiles
+  wifi forget <NAME>            Delete a saved Wi-Fi connection profile
+  wifi on | off                 Enable or disable Wi-Fi radio
+"""
+import getpass
+import os
+import subprocess
+import sys
+
+
+def run_cmd(argv: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def nmcli(*args: str, timeout: float = 25.0) -> subprocess.CompletedProcess:
+    binary = os.environ.get("NMCLI_BIN", "nmcli")
+    return run_cmd([binary, *args], timeout=timeout)
+
+
+def split_nmcli_line(line: str) -> list[str]:
+    """Split a terse nmcli `-t` line where literal colons are escaped as `\\:`."""
+    fields: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    fields.append("".join(buf))
+    return fields
+
+
+def wifi_device() -> str | None:
+    res = nmcli("-t", "-f", "DEVICE,TYPE,STATE", "dev", "status")
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        parts = split_nmcli_line(line)
+        if len(parts) >= 2 and parts[1] == "wifi":
+            return parts[0]
+    return None
+
+
+def wifi_radio() -> str:
+    res = nmcli("radio", "wifi")
+    if res.returncode != 0:
+        return "unknown"
+    return res.stdout.strip() or "unknown"
+
+
+def active_connection(dev: str | None) -> dict:
+    info = {
+        "radio": wifi_radio(),
+        "device": dev or "none",
+        "state": "unavailable",
+        "ssid": "",
+        "ip": "",
+        "signal": "",
+        "freq": "",
+    }
+    if not dev:
+        return info
+    res = nmcli("-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS", "dev", "show", dev)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            parts = split_nmcli_line(line)
+            if len(parts) < 2:
+                continue
+            key, val = parts[0], ":".join(parts[1:])
+            if key == "GENERAL.STATE":
+                info["state"] = val
+            elif key == "GENERAL.CONNECTION":
+                info["ssid"] = "" if val == "--" else val
+            elif key.startswith("IP4.ADDRESS") and not info["ip"]:
+                info["ip"] = val
+
+    if info["ssid"]:
+        scan = nmcli("-t", "-f", "IN-USE,SIGNAL,FREQ", "dev", "wifi", "list", "ifname", dev, "--rescan", "no")
+        if scan.returncode == 0:
+            for line in scan.stdout.splitlines():
+                parts = split_nmcli_line(line)
+                if len(parts) >= 3 and parts[0] == "*":
+                    info["signal"] = parts[1]
+                    info["freq"] = parts[2]
+                    break
+    return info
+
+
+def cmd_status(oneline: bool = False) -> int:
+    info = active_connection(wifi_device())
+    if oneline:
+        if info["ssid"]:
+            sig = f" ({info['signal']}%)" if info["signal"] else ""
+            ip_part = f" {info['ip']}" if info["ip"] else ""
+            print(f"Wi-Fi: {info['ssid']}{sig}{ip_part}")
+        else:
+            print(f"Wi-Fi: disconnected (radio {info['radio']})")
+        return 0
+
+    print(f"radio:      {info['radio']}")
+    print(f"device:     {info['device']}")
+    print(f"state:      {info['state']}")
+    print(f"ssid:       {info['ssid'] or '-'}")
+    print(f"signal:     {info['signal'] + '%' if info['signal'] else '-'}")
+    print(f"frequency:  {info['freq'] or '-'}")
+    print(f"ip:         {info['ip'] or '-'}")
+    return 0
+
+
+def scan_networks(rescan: bool = True) -> list[dict]:
+    args = ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ", "dev", "wifi", "list"]
+    args += ["--rescan", "yes" if rescan else "auto"]
+    res = nmcli(*args, timeout=30.0)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or "Wi-Fi scan failed")
+
+    best: dict[str, dict] = {}
+    for line in res.stdout.splitlines():
+        parts = split_nmcli_line(line)
+        if len(parts) < 5:
+            continue
+        in_use, ssid, sig_raw, sec, freq = parts[:5]
+        if not ssid:
+            continue
+        try:
+            sig = int(sig_raw)
+        except ValueError:
+            sig = 0
+        entry = {
+            "in_use": in_use == "*",
+            "ssid": ssid,
+            "signal": sig,
+            "security": sec or "open",
+            "freq": freq,
+        }
+        prev = best.get(ssid)
+        if prev is None or entry["in_use"] or (not prev["in_use"] and sig > prev["signal"]):
+            best[ssid] = entry
+    return sorted(best.values(), key=lambda x: (not x["in_use"], -x["signal"], x["ssid"].lower()))
+
+
+def print_networks(networks: list[dict]) -> None:
+    if not networks:
+        print("No Wi-Fi networks found.")
+        return
+    print(f"{'#':>2}  {'*':1} {'SSID':<30} {'SIG':>4}  {'SECURITY':<16} {'FREQ'}")
+    print("-" * 68)
+    for idx, net in enumerate(networks, 1):
+        mark = "*" if net["in_use"] else " "
+        ssid = net["ssid"][:30]
+        print(f"{idx:>2}  {mark} {ssid:<30} {net['signal']:>3}%  {net['security']:<16} {net['freq']}")
+
+
+def saved_profiles() -> list[str]:
+    res = nmcli("-t", "-f", "NAME,TYPE", "con", "show")
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or "Failed to list saved connections")
+    names = []
+    for line in res.stdout.splitlines():
+        parts = split_nmcli_line(line)
+        if len(parts) >= 2 and parts[1] in ("802-11-wireless", "wifi"):
+            names.append(parts[0])
+    return names
+
+
+def cmd_connect(ssid: str, password: str | None = None, security: str | None = None) -> int:
+    # If a saved profile exists and no explicit password was supplied, bring it up first.
+    if password is None:
+        try:
+            if ssid in saved_profiles():
+                up = nmcli("con", "up", "id", ssid, timeout=30.0)
+                if up.returncode == 0:
+                    print(up.stdout.strip() or f"Connected to saved profile: {ssid}")
+                    return 0
+        except RuntimeError:
+            pass
+
+    if password is None and security not in (None, "", "--", "open"):
+        if sys.stdin.isatty():
+            password = getpass.getpass(f"Password for {ssid} (empty for open): ")
+
+    args = ["dev", "wifi", "connect", ssid]
+    if password:
+        args += ["password", password]
+    res = nmcli(*args, timeout=35.0)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip() or f"Failed to connect to {ssid}"
+        print(f"wifi: {msg}", file=sys.stderr)
+        return 1
+    print(res.stdout.strip() or f"Connected to {ssid}")
+    return 0
+
+
+def cmd_disconnect() -> int:
+    dev = wifi_device()
+    if not dev:
+        print("wifi: no Wi-Fi device found", file=sys.stderr)
+        return 1
+    res = nmcli("dev", "disconnect", dev)
+    if res.returncode != 0:
+        print(f"wifi: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        return 1
+    print(res.stdout.strip() or f"Disconnected {dev}")
+    return 0
+
+
+def cmd_saved() -> int:
+    profiles = saved_profiles()
+    if not profiles:
+        print("No saved Wi-Fi profiles.")
+        return 0
+    for idx, name in enumerate(profiles, 1):
+        print(f"{idx:>2}) {name}")
+    return 0
+
+
+def cmd_forget(name: str) -> int:
+    res = nmcli("con", "delete", "id", name)
+    if res.returncode != 0:
+        print(f"wifi: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        return 1
+    print(res.stdout.strip() or f"Deleted profile: {name}")
+    return 0
+
+
+def cmd_radio(state: str) -> int:
+    res = nmcli("radio", "wifi", state)
+    if res.returncode != 0:
+        print(f"wifi: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        return 1
+    print(f"Wi-Fi radio: {state}")
+    return 0
+
+
+def interactive_menu() -> int:
+    cached_nets: list[dict] = []
+    while True:
+        print()
+        cmd_status(oneline=True)
+        print("  1) Scan & list networks")
+        print("  2) Connect to network")
+        print("  3) Disconnect")
+        print("  4) List saved networks")
+        print("  5) Forget saved network")
+        print("  6) Toggle Wi-Fi radio on/off")
+        print("  7) Detailed status")
+        print("  q) Quit")
+        try:
+            choice = input("wifi> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice in ("q", "quit", ""):
+            return 0
+        try:
+            if choice == "1":
+                print("Scanning...")
+                cached_nets = scan_networks(rescan=True)
+                print_networks(cached_nets)
+            elif choice == "2":
+                if not cached_nets:
+                    print("Scanning...")
+                    cached_nets = scan_networks(rescan=True)
+                print_networks(cached_nets)
+                sel = input("Number or SSID (blank to cancel)> ").strip()
+                if not sel:
+                    continue
+                security = "secured"
+                if sel.isdigit() and 1 <= int(sel) <= len(cached_nets):
+                    picked = cached_nets[int(sel) - 1]
+                    ssid = picked["ssid"]
+                    security = picked["security"]
+                else:
+                    ssid = sel
+                cmd_connect(ssid, password=None, security=security)
+            elif choice == "3":
+                cmd_disconnect()
+            elif choice == "4":
+                cmd_saved()
+            elif choice == "5":
+                profiles = saved_profiles()
+                if not profiles:
+                    print("No saved Wi-Fi profiles.")
+                    continue
+                for idx, name in enumerate(profiles, 1):
+                    print(f"{idx:>2}) {name}")
+                sel = input("Number or profile name to forget> ").strip()
+                if not sel:
+                    continue
+                target = profiles[int(sel) - 1] if (sel.isdigit() and 1 <= int(sel) <= len(profiles)) else sel
+                cmd_forget(target)
+            elif choice == "6":
+                cur = wifi_radio()
+                cmd_radio("off" if cur == "enabled" else "on")
+            elif choice == "7":
+                cmd_status(oneline=False)
+            else:
+                print("Invalid choice.")
+        except (RuntimeError, ValueError) as err:
+            print(f"Error: {err}")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return interactive_menu()
+    cmd = argv[0].lower()
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "status":
+        return cmd_status(oneline="--oneline" in argv[1:])
+    if cmd in ("scan", "list"):
+        nets = scan_networks(rescan=(cmd == "scan"))
+        print_networks(nets)
+        return 0
+    if cmd == "connect":
+        if len(argv) < 2:
+            print("Usage: wifi connect <SSID> [PASSWORD]", file=sys.stderr)
+            return 2
+        ssid = argv[1]
+        pw = argv[2] if len(argv) >= 3 else None
+        return cmd_connect(ssid, password=pw, security="secured" if pw is None else "provided")
+    if cmd == "disconnect":
+        return cmd_disconnect()
+    if cmd == "saved":
+        return cmd_saved()
+    if cmd == "forget":
+        if len(argv) != 2:
+            print("Usage: wifi forget <NAME>", file=sys.stderr)
+            return 2
+        return cmd_forget(argv[1])
+    if cmd in ("on", "off"):
+        return cmd_radio(cmd)
+
+    print("Usage: wifi [status|scan|list|connect <SSID> [PASS]|disconnect|saved|forget <NAME>|on|off]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except RuntimeError as exc:
+        print(f"wifi: {exc}", file=sys.stderr)
+        sys.exit(1)

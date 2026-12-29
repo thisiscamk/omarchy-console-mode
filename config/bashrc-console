@@ -1,0 +1,62 @@
+# Interactive bash initialization for Console mode for Omarchy A.
+# Keeps the user's normal ~/.bashrc untouched while providing a plain
+# single-user-style console environment inside the console session.
+
+if [ -r /etc/bash.bashrc ]; then
+  . /etc/bash.bashrc
+fi
+if [ -r "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+
+for _dir in "@BIN_DIR@" "$HOME/.local/bin" "/usr/lib/omarchy-console"; do
+  [ -d "$_dir" ] || continue
+  case ":$PATH:" in
+    *":$_dir:"*) ;;
+    *) export PATH="$_dir:$PATH" ;;
+  esac
+done
+unset _dir
+
+# Plain Linux console prompt (disable starship/fancy prompts in console mode).
+unset PROMPT_COMMAND
+PS1='\[\033[1;32m\]\u@\h\[\033[0m\]:\[\033[1;37m\]\w\[\033[0m\]\$ '
+PS2='> '
+
+# Colored compact status banner once per terminal start (<= 64 cols so it
+# never wraps in either portrait (83 cols) or landscape (112 cols)).
+if [ -z "${OMARCHY_CONSOLE_BANNER_SHOWN:-}" ]; then
+  export OMARCHY_CONSOLE_BANNER_SHOWN=1
+  _bg=$'\033[1;32m'
+  _bw=$'\033[1;37m'
+  _c=$'\033[0;36m'
+  _d=$'\033[0;90m'
+  _r=$'\033[0m'
+
+  _host="$(uname -n 2>/dev/null || echo ipad)"
+  _kern="$(uname -r 2>/dev/null || true)"
+  _rule='------------------------------------------------------------'
+
+  printf '\n'
+  printf '  %sConsole mode for Omarchy A%s  %s//  %s%s\n' "$_bg" "$_r" "$_d" "$_host" "$_r"
+  printf '  %s%s%s\n' "$_d" "$_rule" "$_r"
+  printf '  %skernel:%s %s\n' "$_c" "$_r" "$_kern"
+  if command -v pwr >/dev/null 2>&1; then
+    while IFS=$'\t' read -r _k _v; do
+      [ -n "$_v" ] || continue
+      case "$_k" in
+        power) printf '  %spower:%s  %s\n' "$_c" "$_r" "$_v" ;;
+        disp)  printf '  %sdisp:%s   %s\n' "$_c" "$_r" "$_v" ;;
+      esac
+    done < <(pwr status --banner 2>/dev/null || true)
+  fi
+  if command -v wifi >/dev/null 2>&1; then
+    _wifi="$(wifi status --oneline 2>/dev/null || true)"
+    _wifi="${_wifi#Wi-Fi: }"
+    [ -n "$_wifi" ] && printf '  %snet:%s    %s\n' "$_c" "$_r" "$_wifi"
+  fi
+  printf '  %scmds:%s   %swifi%s | %spwr%s | %sorient%s | %skbd%s | %sawake%s | %ssession-mode%s\n' \
+    "$_c" "$_r" "$_bw" "$_r" "$_bw" "$_r" "$_bw" "$_r" "$_bw" "$_r" "$_bw" "$_r" "$_bw" "$_r"
+  printf '  %s%s%s\n\n' "$_d" "$_rule" "$_r"
+  unset _bg _bw _c _d _r _host _kern _rule _k _v _wifi
+fi

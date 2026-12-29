@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Text-based power, battery, backlight, volume, and hardware-key manager.
+
+Follows Omarchy-A hardware honesty conventions:
+  - Reports battery status/capacity/current/voltage from /sys/class/power_supply
+    separately from external power `online` (never conflating USB gadget with
+    charging or inferring adapter wattage).
+  - Respects backlight `brightness == 0` as screen-dark owned by omarchy-powerd.
+
+Usage:
+  pwr                             Interactive plain-text menu
+  pwr status [--oneline]          Show battery, external power, brightness, volume, awake, powerd
+  pwr awake [on|off|toggle|status|--apply]  Toggle or query stay-awake mode (stops screen sleep)
+  pwr brightness [VAL|+N%|-N%]    Get or set screen brightness (alias: `pwr b`)
+  pwr vol [VAL|+N%|-N%|mute]      Get or set audio volume via wpctl
+  pwr keys [brightness|volume]    Get or set what physical Volume buttons control
+  pwr hw-key up|down              Internal handler bound to Labwc Volume keys
+  pwr blank                       Blank screen now via omarchy-powerd (wake with Power/Home)
+  pwr wake                        Wake screen via omarchy-powerd
+  pwr sleep | suspend             Suspend via systemctl
+  pwr reboot [--yes]              Reboot device (returns to iOS/bootloader)
+  pwr poweroff | shutdown [--yes] Power off device
+"""
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+
+def config_file() -> Path:
+    override = os.environ.get("OMARCHY_CONSOLE_CONFIG")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return base / "omarchy-console/config"
+
+
+def read_config() -> dict[str, str]:
+    data: dict[str, str] = {}
+    path = config_file()
+    if not path.is_file():
+        return data
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        data[key.strip()] = val.strip()
+    return data
+
+
+def write_config(updates: dict[str, str]) -> None:
+    data = read_config()
+    data.update(updates)
+    path = config_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Omarchy-A console mode preferences"]
+    for key in sorted(data):
+        lines.append(f"{key}={data[key]}")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(path)
+
+
+def volume_key_mode() -> str:
+    mode = read_config().get("volume_keys", "brightness").lower()
+    return mode if mode in ("brightness", "volume") else "brightness"
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def read_power_supply() -> dict:
+    base = Path(os.environ.get("OMARCHY_POWER_SUPPLY_PATH", "/sys/class/power_supply"))
+    info: dict = {
+        "battery_name": None,
+        "capacity": None,
+        "status": None,
+        "current_ma": None,
+        "voltage_v": None,
+        "power_w": None,
+        "external_power": "unknown",
+        "external_sources": [],
+    }
+    if not base.is_dir():
+        return info
+
+    for entry in sorted(base.iterdir()):
+        ptype = read_text(entry / "type")
+        if not ptype:
+            continue
+        if ptype == "Battery":
+            present = read_text(entry / "present")
+            if present == "0":
+                continue
+            if info["battery_name"] is not None:
+                continue
+            info["battery_name"] = entry.name
+            cap = read_text(entry / "capacity")
+            if cap and cap.isdigit():
+                info["capacity"] = int(cap)
+            info["status"] = read_text(entry / "status")
+            cur = read_text(entry / "current_now")
+            volt = read_text(entry / "voltage_now")
+            pwr = read_text(entry / "power_now")
+            try:
+                if cur is not None:
+                    info["current_ma"] = int(cur) / 1000.0
+            except ValueError:
+                pass
+            try:
+                if volt is not None:
+                    info["voltage_v"] = int(volt) / 1_000_000.0
+            except ValueError:
+                pass
+            try:
+                if pwr is not None:
+                    info["power_w"] = int(pwr) / 1_000_000.0
+                elif info["current_ma"] is not None and info["voltage_v"] is not None:
+                    info["power_w"] = (info["current_ma"] / 1000.0) * info["voltage_v"]
+            except ValueError:
+                pass
+        else:
+            online = read_text(entry / "online")
+            if online in ("0", "1"):
+                info["external_sources"].append((entry.name, ptype, online == "1"))
+                if online == "1":
+                    info["external_power"] = "connected"
+                elif info["external_power"] == "unknown":
+                    info["external_power"] = "disconnected"
+    return info
+
+
+def find_backlight() -> Path | None:
+    base = Path(os.environ.get("OMARCHY_BACKLIGHT_DIR", os.environ.get("IPADLINUX_BACKLIGHT_DIR", "/sys/class/backlight")))
+    if not base.is_dir():
+        return None
+    candidates = [p for p in sorted(base.iterdir()) if p.is_dir() and (p / "max_brightness").is_file()]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def get_brightness() -> int | None:
+    dev = find_backlight()
+    if not dev:
+        return None
+    max_s = read_text(dev / "max_brightness")
+    cur_s = read_text(dev / "actual_brightness") or read_text(dev / "brightness")
+    if not (max_s and cur_s and max_s.isdigit() and cur_s.isdigit()):
+        return None
+    maximum, current = int(max_s), int(cur_s)
+    if maximum <= 0:
+        return None
+    return (100 * current + maximum // 2) // maximum
+
+
+def set_brightness(spec: str) -> int:
+    dev = find_backlight()
+    if not dev:
+        raise RuntimeError("No backlight device available")
+    max_s = read_text(dev / "max_brightness")
+    cur_s = read_text(dev / "brightness")
+    if not (max_s and cur_s and max_s.isdigit() and cur_s.isdigit()):
+        raise RuntimeError("Unable to read backlight state")
+    maximum, current = int(max_s), int(cur_s)
+    if maximum <= 0:
+        raise RuntimeError("Invalid max_brightness")
+
+    m = re.fullmatch(r"([+-]?)(\d{1,3})%?", spec.strip())
+    if not m:
+        raise ValueError("Brightness must be 1..100, +N%, or -N%")
+    sign, num_s = m.group(1), m.group(2)
+    num = int(num_s)
+
+    if sign:
+        if current == 0:
+            # 0 means omarchy-powerd blanked the panel; do not light it dimly.
+            return 0
+        cur_pct = (100 * current + maximum // 2) // maximum
+        pct = cur_pct + num if sign == "+" else cur_pct - num
+        pct = max(1, min(100, pct))
+    else:
+        if not (1 <= num <= 100):
+            raise ValueError("Brightness percentage must be between 1 and 100")
+        pct = num
+
+    raw = max(1, (maximum * pct + 50) // 100)
+    try:
+        (dev / "brightness").write_text(f"{raw}\n")
+    except OSError as exc:
+        raise RuntimeError(f"Cannot write {dev / 'brightness'}: {exc}") from exc
+    return pct
+
+
+def powerd_cmd(word: str) -> str | None:
+    sock_path = os.environ.get("OMARCHY_POWERD_SOCK", "/run/omarchy-powerd.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(2.0)
+            conn.connect(sock_path)
+            conn.sendall(word.encode("utf-8") + b"\n")
+            return conn.recv(64).decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def wpctl(*args: str) -> subprocess.CompletedProcess:
+    binary = os.environ.get("WPCTL_BIN", "wpctl")
+    return subprocess.run([binary, *args], capture_output=True, text=True, timeout=5)
+
+
+def get_volume() -> tuple[int | None, bool]:
+    try:
+        res = wpctl("get-volume", "@DEFAULT_AUDIO_SINK@")
+    except OSError:
+        return None, False
+    if res.returncode != 0:
+        return None, False
+    out = res.stdout.strip()
+    m = re.search(r"([0-9]+(?:\.[0-9]+)?)", out)
+    if not m:
+        return None, False
+    pct = int(round(float(m.group(1)) * 100))
+    muted = "MUTED" in out
+    return pct, muted
+
+
+def set_volume(spec: str) -> str:
+    s = spec.strip().lower()
+    if s in ("mute", "toggle"):
+        res = wpctl("set-mute", "@DEFAULT_AUDIO_SINK@", "toggle")
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout).strip() or "wpctl mute failed")
+        pct, muted = get_volume()
+        return f"{pct}% (muted)" if muted else f"{pct}%"
+
+    m = re.fullmatch(r"([+-]?)(\d{1,3})%?", s)
+    if not m:
+        raise ValueError("Volume must be 0..100, +N%, -N%, or mute")
+    sign, num_s = m.group(1), m.group(2)
+    num = int(num_s)
+    if sign:
+        cur, _ = get_volume()
+        cur = 0 if cur is None else cur
+        target = max(0, min(100, cur + num if sign == "+" else cur - num))
+    else:
+        if not (0 <= num <= 100):
+            raise ValueError("Volume percentage must be between 0 and 100")
+        target = num
+    res = wpctl("set-volume", "@DEFAULT_AUDIO_SINK@", f"{target}%")
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or "wpctl failed")
+    pct, muted = get_volume()
+    if pct is None:
+        return f"{target}%"
+    return f"{pct}% (muted)" if muted else f"{pct}%"
+
+
+DEFAULT_IDLE_SECONDS = 300
+
+
+def stay_awake_file() -> Path:
+    override = os.environ.get("OMARCHY_STAY_AWAKE_FILE")
+    if override:
+        return Path(override)
+    state_home = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+    return state_home / "omarchy/indicators/stay-awake"
+
+
+def is_awake_enabled() -> bool:
+    return stay_awake_file().is_file()
+
+
+def apply_awake(enabled: bool) -> str | None:
+    marker = stay_awake_file()
+    if enabled:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        return powerd_cmd("idle-config 0 0")
+    marker.unlink(missing_ok=True)
+    idle_s = int(os.environ.get("OMARCHY_IDLE_SECONDS", str(DEFAULT_IDLE_SECONDS)))
+    return powerd_cmd(f"idle-config {idle_s} {idle_s}")
+
+
+def cmd_awake(args: list[str]) -> int:
+    action = args[0].lower() if args else "toggle"
+    if action in ("status", "--status"):
+        if is_awake_enabled():
+            print("awake: ON (screen stays on)")
+        else:
+            print(f"awake: OFF (idle sleep after {DEFAULT_IDLE_SECONDS}s)")
+        return 0
+    if action == "--apply":
+        enabled = is_awake_enabled()
+        ans = apply_awake(enabled)
+        state = "ON" if enabled else "OFF"
+        detail = f" [powerd: {ans}]" if ans else ""
+        print(f"awake: {state}{detail}")
+        return 0
+    if action in ("on", "enable", "stay-awake"):
+        enabled = True
+    elif action in ("off", "disable", "allow-idle"):
+        enabled = False
+    elif action == "toggle":
+        enabled = not is_awake_enabled()
+    else:
+        print("Usage: pwr awake [on|off|toggle|status|--apply]", file=sys.stderr)
+        return 2
+
+    ans = apply_awake(enabled)
+    if ans is None:
+        print("pwr: warning: omarchy-powerd socket unavailable (saved preference only)", file=sys.stderr)
+    if enabled:
+        print("awake: ON (screen stays on)")
+    else:
+        print(f"awake: OFF (idle sleep after {DEFAULT_IDLE_SECONDS}s)")
+    return 0
+
+
+def cmd_status(oneline: bool = False, banner: bool = False) -> int:
+    ps = read_power_supply()
+    bright = get_brightness()
+    vol_pct, vol_muted = get_volume()
+    pd_state = powerd_cmd("status")
+    key_mode = volume_key_mode()
+    awake_on = is_awake_enabled()
+
+    ext_short = {"connected": "on", "disconnected": "off"}.get(ps["external_power"], ps["external_power"])
+
+    if banner:
+        p_parts = []
+        if ps["capacity"] is not None:
+            st = ps["status"] or "unknown"
+            cur = f" ({ps['current_ma']:+.0f}mA)" if ps["current_ma"] is not None else ""
+            p_parts.append(f"{ps['capacity']}% {st}{cur}")
+        p_parts.append(f"Ext: {ext_short}")
+        p_parts.append(f"Awake: {'ON' if awake_on else 'OFF'}")
+
+        d_parts = []
+        if bright is not None:
+            d_parts.append(f"Bright: {bright}%")
+        if vol_pct is not None:
+            d_parts.append(f"Vol: {vol_pct}%{'(M)' if vol_muted else ''}")
+        d_parts.append(f"Keys: {key_mode}")
+
+        print("power\t" + " | ".join(p_parts))
+        print("disp\t" + " | ".join(d_parts))
+        return 0
+
+    if oneline:
+        parts = []
+        if ps["capacity"] is not None:
+            st = ps["status"] or "unknown"
+            cur = f" ({ps['current_ma']:+.0f}mA)" if ps["current_ma"] is not None else ""
+            parts.append(f"Bat: {ps['capacity']}% {st}{cur}")
+        parts.append(f"Ext: {ext_short}")
+        if bright is not None:
+            parts.append(f"Bright: {bright}%")
+        if vol_pct is not None:
+            parts.append(f"Vol: {vol_pct}%{'(M)' if vol_muted else ''}")
+        if awake_on:
+            parts.append("Awake: ON")
+        print(" | ".join(parts))
+        return 0
+
+    cap = f"{ps['capacity']}%" if ps["capacity"] is not None else "unavailable"
+    print(f"battery:        {cap} ({ps['status'] or 'unknown'})")
+    if ps["current_ma"] is not None:
+        print(f"current:        {ps['current_ma']:+.1f} mA")
+    if ps["voltage_v"] is not None:
+        print(f"voltage:        {ps['voltage_v']:.2f} V")
+    if ps["power_w"] is not None:
+        print(f"power:          {ps['power_w']:+.2f} W")
+    print(f"external power: {ps['external_power']}")
+    print(f"brightness:     {f'{bright}%' if bright is not None else 'unavailable'}")
+    if vol_pct is not None:
+        print(f"volume:         {vol_pct}%{' (muted)' if vol_muted else ''}")
+    else:
+        print("volume:         unavailable")
+    print(f"volume keys:    {key_mode}")
+    print(f"awake mode:     {'ON (screen stays on)' if awake_on else f'OFF ({DEFAULT_IDLE_SECONDS}s idle)'}")
+    print(f"powerd state:   {pd_state or 'unavailable'}")
+    return 0
+
+
+def run_systemctl(action: str) -> int:
+    binary = os.environ.get("SYSTEMCTL_BIN", "systemctl")
+    res = subprocess.run([binary, action])
+    return res.returncode
+
+
+def confirm(prompt: str) -> bool:
+    try:
+        ans = input(f"{prompt} [y/N]> ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return ans in ("y", "yes")
+
+
+def interactive_menu() -> int:
+    while True:
+        print()
+        cmd_status(oneline=True)
+        print("  1) Detailed power status")
+        print("  2) Set brightness")
+        print("  3) Set volume / mute")
+        print("  4) Toggle physical volume keys (brightness / volume)")
+        print("  5) Toggle awake mode (stop screen from sleeping)")
+        print("  6) Blank screen (wake with Power or Home)")
+        print("  7) Suspend")
+        print("  8) Reboot (returns to iOS / bootloader)")
+        print("  9) Power off")
+        print("  q) Quit")
+        try:
+            choice = input("pwr> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice in ("q", "quit", ""):
+            return 0
+        try:
+            if choice == "1":
+                cmd_status(oneline=False)
+            elif choice == "2":
+                val = input("Brightness (1..100, +10%, -10%)> ").strip()
+                if val:
+                    pct = set_brightness(val)
+                    print(f"brightness: {pct}%")
+            elif choice == "3":
+                val = input("Volume (0..100, +5%, -5%, mute)> ").strip()
+                if val:
+                    print(f"volume: {set_volume(val)}")
+            elif choice == "4":
+                nxt = "volume" if volume_key_mode() == "brightness" else "brightness"
+                write_config({"volume_keys": nxt})
+                print(f"Physical volume keys now control: {nxt}")
+            elif choice == "5":
+                cmd_awake(["toggle"])
+            elif choice == "6":
+                ans = powerd_cmd("lock")
+                print(f"powerd: {ans}" if ans else "powerd socket unavailable")
+            elif choice == "7":
+                if confirm("Suspend now?"):
+                    return run_systemctl("suspend")
+            elif choice == "8":
+                if confirm("Reboot now?"):
+                    return run_systemctl("reboot")
+            elif choice == "9":
+                if confirm("Power off now?"):
+                    return run_systemctl("poweroff")
+            else:
+                print("Invalid choice.")
+        except (RuntimeError, ValueError) as err:
+            print(f"Error: {err}")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return interactive_menu()
+    cmd = argv[0].lower()
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "status":
+        return cmd_status(oneline="--oneline" in argv[1:], banner="--banner" in argv[1:])
+    if cmd == "awake":
+        return cmd_awake(argv[1:])
+    if cmd in ("brightness", "b"):
+        if len(argv) == 1:
+            pct = get_brightness()
+            if pct is None:
+                print("unavailable")
+                return 1
+            print(f"{pct}%")
+            return 0
+        pct = set_brightness(argv[1])
+        print(f"{pct}%")
+        return 0
+    if cmd in ("vol", "volume"):
+        if len(argv) == 1:
+            pct, muted = get_volume()
+            if pct is None:
+                print("unavailable")
+                return 1
+            print(f"{pct}%{' (muted)' if muted else ''}")
+            return 0
+        print(set_volume(argv[1]))
+        return 0
+    if cmd == "keys":
+        if len(argv) == 1:
+            print(volume_key_mode())
+            return 0
+        target = argv[1].lower()
+        if target not in ("brightness", "volume"):
+            print("Usage: pwr keys [brightness|volume]", file=sys.stderr)
+            return 2
+        write_config({"volume_keys": target})
+        print(f"volume keys: {target}")
+        return 0
+    if cmd == "hw-key":
+        if len(argv) != 2 or argv[1].lower() not in ("up", "down"):
+            print("Usage: pwr hw-key up|down", file=sys.stderr)
+            return 2
+        step = "+5%" if argv[1].lower() == "up" else "-5%"
+        if volume_key_mode() == "brightness":
+            set_brightness(step)
+        else:
+            set_volume(step)
+        return 0
+    if cmd in ("blank", "off-screen", "screen-off"):
+        ans = powerd_cmd("lock")
+        if ans is None:
+            print("pwr: omarchy-powerd socket unavailable", file=sys.stderr)
+            return 1
+        print(f"screen: blanking ({ans})")
+        return 0
+    if cmd == "wake":
+        ans = powerd_cmd("wake")
+        if ans is None:
+            print("pwr: omarchy-powerd socket unavailable", file=sys.stderr)
+            return 1
+        print(f"screen: wake ({ans})")
+        return 0
+    if cmd in ("sleep", "suspend"):
+        return run_systemctl("suspend")
+    if cmd == "reboot":
+        if "--yes" not in argv[1:] and sys.stdin.isatty():
+            if not confirm("Reboot now?"):
+                return 0
+        return run_systemctl("reboot")
+    if cmd in ("poweroff", "shutdown"):
+        if "--yes" not in argv[1:] and sys.stdin.isatty():
+            if not confirm("Power off now?"):
+                return 0
+        return run_systemctl("poweroff")
+
+    print("Usage: pwr [status|brightness|vol|keys|blank|wake|sleep|reboot|poweroff]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (RuntimeError, ValueError) as exc:
+        print(f"pwr: {exc}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Minimal omarchy-shell IPC lock shim for console mode.
+
+omarchy-powerd calls `omarchy-shell lock lock` and polls `omarchy-shell lock status`
+before allowing the screen to stay dark or enter suspend, and calls
+`omarchy-shell -q lock woke` when waking the display.
+
+In console mode (no Quickshell / no PIN lock), this tiny server listens on the
+UNIX domain socket(s) that `/usr/bin/omarchy-shell` checks first:
+  1. $XDG_RUNTIME_DIR/omarchy-shell-display-$WAYLAND_DISPLAY.sock (current Omarchy-A)
+  2. $XDG_RUNTIME_DIR/omarchy-shell-<md5("$OMARCHY_PATH/shell\n$WAYLAND_DISPLAY")[:16]>.sock
+
+Protocol (matching omarchy-shell-ipc and socat fallback in /usr/bin/omarchy-shell):
+    Request:  field1 \x1f field2 ... \x1e
+    Response: OK \x1f <output> \x1e
+
+Behavior:
+  - `lock lock`   -> replies `ok` (lets omarchy-powerd blank/suspend immediately)
+  - `lock status` -> replies `{"secure":true}` (satisfies powerd and makes
+                     omarchy-home-button a safe no-op while awake)
+  - `lock woke`   -> tells omarchy-powerd `unlocked` (keeps USB authorized)
+                     and replies empty OK
+  - `shell ping`  -> replies `pong`
+  - any other IPC -> replies empty OK so helper scripts never block on `qs ipc`
+"""
+import hashlib
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import sys
+
+UNIT_SEP = "\x1f"
+RECORD_SEP = "\x1e"
+
+
+def socket_paths(omarchy_path: str, wayland_display: str, runtime_dir: str) -> list[Path]:
+    paths: list[Path] = []
+    if omarchy_path == "/usr/share/omarchy" and re.fullmatch(r"wayland-[0-9]+", wayland_display):
+        paths.append(Path(runtime_dir) / f"omarchy-shell-display-{wayland_display}.sock")
+    digest = hashlib.md5(f"{omarchy_path}/shell\n{wayland_display}".encode()).hexdigest()
+    hash_sock = Path(runtime_dir) / f"omarchy-shell-{digest[:16]}.sock"
+    if hash_sock not in paths:
+        paths.append(hash_sock)
+    return paths
+
+
+def notify_powerd_unlocked(powerd_sock: str = "/run/omarchy-powerd.sock") -> None:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(0.5)
+            conn.connect(powerd_sock)
+            conn.sendall(b"unlocked\n")
+            conn.recv(64)
+    except OSError:
+        pass
+
+
+def handle_request(raw: bytes, powerd_sock: str = "/run/omarchy-powerd.sock") -> bytes:
+    text = raw.decode("utf-8", errors="replace")
+    if RECORD_SEP in text:
+        text = text.split(RECORD_SEP, 1)[0]
+    parts = text.split(UNIT_SEP) if text else []
+
+    output = ""
+    if parts[:2] == ["lock", "lock"]:
+        output = "ok"
+    elif parts[:2] == ["lock", "status"]:
+        output = '{"secure":true}'
+    elif parts[:2] == ["lock", "woke"]:
+        notify_powerd_unlocked(powerd_sock)
+        output = ""
+    elif parts[:2] == ["shell", "ping"]:
+        output = "pong"
+
+    return f"OK{UNIT_SEP}{output}{RECORD_SEP}".encode("utf-8")
+
+
+def parent_alive(pid: int) -> bool:
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def main() -> int:
+    omarchy_path = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    wayland_display = os.environ.get("WAYLAND_DISPLAY", "")
+    powerd_sock = os.environ.get("OMARCHY_POWERD_SOCK", "/run/omarchy-powerd.sock")
+    labwc_pid = int(os.environ.get("LABWC_PID", "0") or "0")
+
+    if not wayland_display:
+        candidates = sorted(
+            (p for p in Path(runtime_dir).glob("wayland-[0-9]*") if not p.name.endswith(".lock")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            wayland_display = candidates[0].name
+
+    sock_files = socket_paths(omarchy_path, wayland_display, runtime_dir)
+    servers: list[tuple[socket.socket, Path]] = []
+    for sock_file in sock_files:
+        sock_file.parent.mkdir(parents=True, exist_ok=True)
+        sock_file.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_file))
+        os.chmod(sock_file, 0o600)
+        srv.listen(16)
+        srv.setblocking(False)
+        servers.append((srv, sock_file))
+
+    running = True
+
+    def stop(*_args):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    try:
+        while running:
+            if not parent_alive(labwc_pid):
+                break
+            readable, _, _ = select.select([s for s, _ in servers], [], [], 1.0)
+            for srv in readable:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                with conn:
+                    conn.settimeout(0.5)
+                    try:
+                        data = b""
+                        while RECORD_SEP.encode() not in data and len(data) < 4096:
+                            chunk = conn.recv(1024)
+                            if not chunk:
+                                break
+                            data += chunk
+                        if data:
+                            conn.sendall(handle_request(data, powerd_sock=powerd_sock))
+                    except OSError:
+                        pass
+    finally:
+        for srv, sock_file in servers:
+            srv.close()
+            sock_file.unlink(missing_ok=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

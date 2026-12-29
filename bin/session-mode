@@ -1,0 +1,213 @@
+#!/bin/bash
+# Switch cleanly between Omarchy-A console mode and stock Omarchy-A desktop.
+# Leaves all upstream/system files in /usr and /etc untouched; toggles only
+# ~/.config/labwc/{rc.xml,autostart} with verified backup/restore.
+#
+# Usage:
+#   session-mode status
+#   session-mode console [--no-restart]
+#   session-mode desktop [--no-restart]
+#   session-mode toggle [--no-restart]
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cfg_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+labwc_dir="$cfg_home/labwc"
+user_console_dir="$cfg_home/omarchy-console"
+sys_console_dir="${OMARCHY_CONSOLE_SYS_DIR:-/usr/share/omarchy-console}"
+state_dir="$state_home/omarchy-console"
+backup_dir="$state_dir/backup"
+mode_file="$state_dir/mode"
+marker="omarchy-console-session"
+
+find_template() {
+  if [ -r "$user_console_dir/$1" ]; then
+    printf '%s\n' "$user_console_dir/$1"
+  elif [ -r "$sys_console_dir/$1" ]; then
+    printf '%s\n' "$sys_console_dir/$1"
+  else
+    return 1
+  fi
+}
+
+is_console_file() {
+  [ -r "$1" ] && grep -q "$marker" "$1" 2>/dev/null
+}
+
+current_mode() {
+  if is_console_file "$labwc_dir/rc.xml" && is_console_file "$labwc_dir/autostart"; then
+    echo "console"
+  else
+    echo "desktop"
+  fi
+}
+
+backup_stock_file() {
+  local name="$1"
+  local src="$labwc_dir/$name"
+  local dst="$backup_dir/$name"
+  mkdir -p "$backup_dir"
+  if [ -e "$dst" ]; then
+    return 0
+  fi
+  if [ -f "$src" ] && ! is_console_file "$src"; then
+    cp -p "$src" "$dst"
+  fi
+}
+
+restore_stock_file() {
+  local name="$1"
+  local dst="$labwc_dir/$name"
+  local bak="$backup_dir/$name"
+  local fallback1="/usr/share/omarchy/config/labwc/$name"
+  local fallback2="/etc/skel/.config/labwc/$name"
+  mkdir -p "$labwc_dir"
+  if [ -f "$bak" ]; then
+    cp -p "$bak" "$dst"
+  elif [ -f "$fallback1" ]; then
+    cp -p "$fallback1" "$dst"
+  elif [ -f "$fallback2" ]; then
+    cp -p "$fallback2" "$dst"
+  else
+    echo "session-mode: warning: no stock backup or fallback found for $name" >&2
+    return 1
+  fi
+  if [ "$name" = "autostart" ]; then
+    chmod 755 "$dst"
+  fi
+}
+
+restart_compositor() {
+  local no_restart="${1:-0}"
+  if [ "$no_restart" = "1" ]; then
+    return 0
+  fi
+  if command -v pgrep >/dev/null 2>&1 && pgrep -u "$(id -u)" -x labwc >/dev/null 2>&1; then
+    echo "Restarting labwc to apply mode (arch-ipad-login-session will relaunch it)..."
+    pkill -u "$(id -u)" -x labwc || true
+  else
+    echo "No running labwc found; new mode will apply on next session start."
+  fi
+}
+
+cleanup_stock_session() {
+  local uid
+  uid="$(id -u)"
+  pkill -u "$uid" -x quickshell 2>/dev/null || true
+  pkill -u "$uid" -f 'omarchy-launch-shell' 2>/dev/null || true
+  pkill -u "$uid" -f 'arch-ipad-rotate-output' 2>/dev/null || true
+  pkill -u "$uid" -f 'arch-ipad-auto-brightness' 2>/dev/null || true
+  pkill -u "$uid" -f 'wvkbd-mobintl' 2>/dev/null || true
+  pkill -u "$uid" -f 'omarchy-keyboard' 2>/dev/null || true
+}
+
+cleanup_console_session() {
+  local uid
+  uid="$(id -u)"
+  if [ -x "$script_dir/kbd" ]; then
+    "$script_dir/kbd" stop >/dev/null 2>&1 || true
+  elif command -v kbd >/dev/null 2>&1; then
+    kbd stop >/dev/null 2>&1 || true
+  fi
+  pkill -u "$uid" -f 'omarchy-console-lockshim' 2>/dev/null || true
+  pkill -u "$uid" -f 'omarchy-console-terminal' 2>/dev/null || true
+}
+
+enable_console() {
+  local no_restart="${1:-0}"
+  local rc_src auto_src
+  rc_src="$(find_template labwc-rc.xml)" || {
+    echo "session-mode: missing labwc-rc.xml in $user_console_dir or $sys_console_dir" >&2
+    exit 1
+  }
+  auto_src="$(find_template labwc-autostart)" || {
+    echo "session-mode: missing labwc-autostart in $user_console_dir or $sys_console_dir" >&2
+    exit 1
+  }
+
+  mkdir -p "$labwc_dir" "$state_dir"
+  backup_stock_file rc.xml
+  backup_stock_file autostart
+
+  cp "$rc_src" "$labwc_dir/rc.xml.tmp"
+  mv "$labwc_dir/rc.xml.tmp" "$labwc_dir/rc.xml"
+
+  cp "$auto_src" "$labwc_dir/autostart.tmp"
+  chmod 755 "$labwc_dir/autostart.tmp"
+  mv "$labwc_dir/autostart.tmp" "$labwc_dir/autostart"
+
+  printf 'console\n' >"$mode_file"
+  echo "Session mode set to: console"
+  if [ "$no_restart" != "1" ]; then
+    cleanup_stock_session
+  fi
+  restart_compositor "$no_restart"
+}
+
+enable_desktop() {
+  local no_restart="${1:-0}"
+  mkdir -p "$state_dir"
+
+  if [ "$no_restart" != "1" ]; then
+    cleanup_console_session
+  fi
+
+  restore_stock_file rc.xml
+  restore_stock_file autostart
+
+  printf 'desktop\n' >"$mode_file"
+  echo "Session mode set to: desktop (stock Omarchy-A)"
+  restart_compositor "$no_restart"
+}
+
+cmd="${1:-status}"
+no_restart=0
+for arg in "${@:2}"; do
+  case "$arg" in
+    --no-restart) no_restart=1 ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+case "$cmd" in
+  status)
+    mode="$(current_mode)"
+    echo "mode:   $mode"
+    echo "labwc:  $labwc_dir"
+    if [ -f "$backup_dir/rc.xml" ] && [ -f "$backup_dir/autostart" ]; then
+      echo "backup: present ($backup_dir)"
+    else
+      echo "backup: not yet created (will capture stock files on first switch)"
+    fi
+    ;;
+  console)
+    enable_console "$no_restart"
+    ;;
+  desktop)
+    enable_desktop "$no_restart"
+    ;;
+  toggle)
+    if [ "$(current_mode)" = "console" ]; then
+      enable_desktop "$no_restart"
+    else
+      enable_console "$no_restart"
+    fi
+    ;;
+  -h|--help|help)
+    cat <<'USAGE'
+Usage: session-mode [status|console|desktop|toggle] [--no-restart]
+
+  status     Show current active session mode and backup state
+  console    Switch to minimal single-user-style console session
+  desktop    Restore stock Omarchy-A Labwc/Quickshell desktop
+  toggle     Flip between console and desktop modes
+  --no-restart  Update config without restarting a running labwc
+USAGE
+    ;;
+  *)
+    echo "Usage: session-mode [status|console|desktop|toggle] [--no-restart]" >&2
+    exit 2
+    ;;
+esac

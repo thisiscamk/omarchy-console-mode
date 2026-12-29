@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.pkg.tar.*
+pkg/
+src/
+.DS_Store
+console-mode-screenshot.png
+wifi-display-override

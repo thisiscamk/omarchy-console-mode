@@ -1,0 +1,40 @@
+post_install() {
+  cat <<'EOF'
+==> omarchy-console-mode installed.
+    Enable console mode for your user (no reboot needed):
+      omarchy-console console
+    Return to stock Omarchy-A desktop anytime:
+      omarchy-console desktop
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> omarchy-console-mode upgraded.
+    If you are currently in console mode, run 'omarchy-console console'
+    to refresh ~/.config/labwc/{rc.xml,autostart} with the updated templates.
+EOF
+}
+
+pre_remove() {
+  local home labwc bak f
+  for home in /home/*; do
+    [ -d "$home" ] || continue
+    labwc="$home/.config/labwc"
+    bak="$home/.local/state/omarchy-console/backup"
+    for f in rc.xml autostart; do
+      if [ -r "$labwc/$f" ] && grep -q 'omarchy-console-session' "$labwc/$f" 2>/dev/null; then
+        if [ -f "$bak/$f" ]; then
+          cp -p "$bak/$f" "$labwc/$f"
+          echo "==> Restored stock $labwc/$f from backup before package removal."
+        elif [ -f "/usr/share/omarchy/config/labwc/$f" ]; then
+          cp -p "/usr/share/omarchy/config/labwc/$f" "$labwc/$f"
+          echo "==> Restored default $labwc/$f from /usr/share/omarchy/config/labwc/$f."
+        else
+          echo "==> Warning: $labwc/$f still references omarchy-console-session; restore it manually."
+        fi
+        [ "$f" = "autostart" ] && chmod 755 "$labwc/$f"
+      fi
+    done
+  done
+}

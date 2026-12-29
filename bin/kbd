@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""On-screen keyboard controller for Omarchy-A console mode.
+
+Uses Omarchy's built-in patched wvkbd-mobintl with a monochrome Linux-console
+palette, visible by default at the bottom of the screen. Keeps its own PID and
+state files in $XDG_RUNTIME_DIR so omarchy-powerd's `omarchy-keyboard hide`
+does not unexpectedly hide the console keyboard across screen blank/wake.
+
+Usage:
+  kbd                Show status (or toggle with `kbd toggle`)
+  kbd start [--hidden]  Start keyboard (visible by default, or hidden with --hidden)
+  kbd show           Show keyboard (starts it if not running)
+  kbd hide           Hide keyboard (e.g. when using a physical keyboard)
+  kbd toggle         Toggle visibility
+  kbd refit          Re-assert exclusive zone if visible so terminal fits above OSK
+  kbd status         Print running/visibility status
+  kbd restart        Restart keyboard process
+  kbd stop           Stop keyboard process
+"""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+
+def runtime_dir() -> Path:
+    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+
+
+def pid_file() -> Path:
+    return runtime_dir() / "omarchy-console-kbd.pid"
+
+
+def state_file() -> Path:
+    return runtime_dir() / "omarchy-console-kbd.visible"
+
+
+def log_file() -> Path:
+    return runtime_dir() / "omarchy-console/kbd.log"
+
+
+def find_binary() -> Path:
+    override = os.environ.get("KBD_BINARY")
+    if override:
+        path = Path(override)
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+        raise RuntimeError(f"Configured KBD_BINARY is not executable: {path}")
+
+    omarchy_root = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy"))
+    omarchy_bin = omarchy_root / "trials/wvkbd-mobintl-v0.20-font18-special15-state"
+    if omarchy_bin.is_file() and os.access(omarchy_bin, os.X_OK):
+        return omarchy_bin
+
+    for candidate in ("wvkbd-mobintl", "wvkbd-deskintl"):
+        found = shutil.which(candidate)
+        if found:
+            return Path(found)
+    raise RuntimeError("No wvkbd binary found")
+
+
+def live_pid() -> int | None:
+    try:
+        pid = int(pid_file().read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        if b"wvkbd" in cmdline or b"kbd" in cmdline:
+            return pid
+    except OSError:
+        return None
+    return None
+
+
+def is_visible() -> bool:
+    if live_pid() is None:
+        return False
+    try:
+        return state_file().read_text().strip() == "1"
+    except OSError:
+        return True
+
+
+def is_phone_screen(env: dict[str, str]) -> bool:
+    """Match Omarchy-A's phone check: short logical edge < 480 px."""
+    if os.environ.get("KBD_FORCE_LAYOUT"):
+        return False
+    wlr_bin = os.environ.get("WLR_RANDR_BIN", "wlr-randr")
+    try:
+        import json
+        res = subprocess.run([wlr_bin, "--json"], capture_output=True, text=True, timeout=3, env=env)
+        if res.returncode != 0:
+            return False
+        for output in json.loads(res.stdout):
+            if not output.get("enabled", True):
+                continue
+            mode = next((m for m in output.get("modes", []) if m.get("current")), None)
+            scale = output.get("scale") or 1
+            if mode and scale > 0:
+                return min(mode["width"], mode["height"]) / scale < 480
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def build_command(binary: Path, hidden: bool = False, phone: bool = False) -> list[str]:
+    portrait_h = os.environ.get("KBD_HEIGHT_PORTRAIT", "270")
+    landscape_h = os.environ.get("KBD_HEIGHT_LANDSCAPE", "220")
+    args = [
+        str(binary),
+        "--no-popup",
+        "-H", portrait_h,
+        "-L", landscape_h,
+        "--bg", os.environ.get("KBD_COLOR_BG", "000000"),
+        "--fg", os.environ.get("KBD_COLOR_FG", "161616"),
+        "--fg-sp", os.environ.get("KBD_COLOR_FG_SP", "242424"),
+        "--press", os.environ.get("KBD_COLOR_PRESS", "555555"),
+        "--press-sp", os.environ.get("KBD_COLOR_PRESS_SP", "555555"),
+        "--text", os.environ.get("KBD_COLOR_TEXT", "e6e6e6"),
+        "--text-sp", os.environ.get("KBD_COLOR_TEXT_SP", "ffffff"),
+    ]
+    if phone:
+        args += ["-l", "phone,phonenum,phonesym"]
+    if hidden:
+        args.append("--hidden")
+    extra = os.environ.get("KBD_EXTRA_ARGS", "").strip()
+    if extra:
+        args.extend(extra.split())
+    return args
+
+
+def launch(hidden: bool = False) -> int:
+    if pid := live_pid():
+        return pid
+    binary = find_binary()
+    runtime_dir().mkdir(parents=True, exist_ok=True)
+    log_file().parent.mkdir(parents=True, exist_ok=True)
+    state_file().write_text("0\n" if hidden else "1\n")
+
+    env = os.environ.copy()
+    rt = str(runtime_dir())
+    env["XDG_RUNTIME_DIR"] = rt
+    disp = env.get("WAYLAND_DISPLAY", "")
+    disp_path = Path(disp) if disp.startswith("/") else Path(rt) / disp
+    if not disp or not disp_path.exists():
+        candidates = sorted(
+            (p for p in Path(rt).glob("wayland-[0-9]*") if not p.name.endswith(".lock") and p.is_socket()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            env["WAYLAND_DISPLAY"] = candidates[0].name
+    env["WVKBD_STATE_FILE"] = str(state_file())
+    cmd = build_command(binary, hidden=hidden, phone=is_phone_screen(env))
+    with log_file().open("ab") as log:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            env=env,
+            start_new_session=True,
+        )
+    pid_file().write_text(f"{proc.pid}\n")
+    return proc.pid
+
+
+def wait_for_ready(pid: int, timeout: float = 0.5) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            raise RuntimeError(f"Keyboard exited early; check {log_file()}")
+        try:
+            status = Path(f"/proc/{pid}/status").read_text()
+            for line in status.splitlines():
+                if line.startswith("SigBlk:"):
+                    mask = int(line.split()[1], 16)
+                    if mask & (1 << (signal.SIGUSR2 - 1)):
+                        return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+
+
+def wait_for_state(expected: str, timeout: float = 1.2) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if state_file().read_text().strip() == expected:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
+def cmd_show() -> int:
+    pid = live_pid()
+    if pid is None:
+        pid = launch(hidden=False)
+        print(f"keyboard: started (pid {pid})")
+        return 0
+    os.kill(pid, signal.SIGUSR2)
+    if not wait_for_state("1", timeout=0.6):
+        state_file().write_text("1\n")
+    print("keyboard: visible")
+    return 0
+
+
+def cmd_hide() -> int:
+    pid = live_pid()
+    if pid is None:
+        print("keyboard: not running")
+        return 0
+    os.kill(pid, signal.SIGUSR1)
+    if not wait_for_state("0", timeout=0.8):
+        state_file().write_text("0\n")
+    print("keyboard: hidden")
+    return 0
+
+
+def cmd_refit(delay: float = 0.0) -> int:
+    if delay > 0:
+        time.sleep(delay)
+    pid = live_pid()
+    if pid is None or not is_visible():
+        return 0
+    os.kill(pid, signal.SIGUSR1)
+    wait_for_state("0", timeout=1.0)
+    time.sleep(0.25)
+    os.kill(pid, signal.SIGUSR2)
+    wait_for_state("1", timeout=1.0)
+    return 0
+
+
+def cmd_stop() -> int:
+    pid = live_pid()
+    if pid is None:
+        pid_file().unlink(missing_ok=True)
+        state_file().unlink(missing_ok=True)
+        print("keyboard: stopped")
+        return 0
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(40):
+        if live_pid() is None:
+            break
+        time.sleep(0.05)
+    pid_file().unlink(missing_ok=True)
+    state_file().unlink(missing_ok=True)
+    print("keyboard: stopped")
+    return 0
+
+
+def cmd_status() -> int:
+    pid = live_pid()
+    if pid is None:
+        print("keyboard: stopped")
+    else:
+        vis = "visible" if is_visible() else "hidden"
+        print(f"keyboard: {vis} (pid {pid})")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        cmd_status()
+        print("usage: kbd [show|hide|toggle|status|start|restart|stop]")
+        return 0
+
+    mode = argv[0].lower()
+    if mode in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if mode == "start":
+        hidden = "--hidden" in argv[1:]
+        pid = launch(hidden=hidden)
+        wait_for_ready(pid)
+        state_word = "hidden" if hidden else "visible"
+        print(f"keyboard: {state_word} (pid {pid})")
+        return 0
+    if mode == "show":
+        return cmd_show()
+    if mode == "hide":
+        return cmd_hide()
+    if mode == "toggle":
+        return cmd_hide() if is_visible() else cmd_show()
+    if mode == "refit":
+        delay = 0.0
+        if len(argv) >= 3 and argv[1] == "--delay":
+            try:
+                delay = max(0.0, min(5.0, float(argv[2])))
+            except ValueError:
+                pass
+        return cmd_refit(delay=delay)
+    if mode == "status":
+        return cmd_status()
+    if mode == "stop":
+        return cmd_stop()
+    if mode == "restart":
+        cmd_stop()
+        pid = launch(hidden=False)
+        print(f"keyboard: restarted (pid {pid})")
+        return 0
+
+    print("Usage: kbd [start|show|hide|toggle|status|restart|stop]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except RuntimeError as exc:
+        print(f"kbd: {exc}", file=sys.stderr)
+        sys.exit(1)

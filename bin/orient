@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Manual display orientation and scale controller for Omarchy-A console mode.
+
+Uses wlr-randr directly; no accelerometer or auto-rotation daemon is used.
+Labwc automatically transforms touchscreen input because arch-ipad-login-session
+maps touch devices to the connected panel output.
+
+Usage:
+  orient                     Interactive text menu
+  orient status              Show current output, mode, transform, and scale
+  orient <target>            Set orientation:
+                               landscape | 90 | left
+                               landscape-flipped | 270 | right
+                               portrait | 0 | normal
+                               portrait-flipped | 180 | inverted
+                               next | cw | prev | ccw | flip
+  orient scale <1.0..4.0>    Set logical display scale
+  orient --apply             Apply saved orientation (default: 90 / landscape)
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+CYCLE = ("normal", "90", "180", "270")
+ALIASES = {
+    "0": "normal",
+    "normal": "normal",
+    "portrait": "normal",
+    "90": "90",
+    "landscape": "90",
+    "left": "90",
+    "180": "180",
+    "inverted": "180",
+    "portrait-flipped": "180",
+    "upside-down": "180",
+    "270": "270",
+    "landscape-flipped": "270",
+    "right": "270",
+}
+FRIENDLY = {
+    "normal": "portrait (0 / normal)",
+    "90": "landscape (90)",
+    "180": "portrait-flipped (180)",
+    "270": "landscape-flipped (270)",
+}
+DEFAULT_TRANSFORM = "90"
+
+
+def state_file() -> Path:
+    override = os.environ.get("ORIENT_STATE_FILE")
+    if override:
+        return Path(override)
+    base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+    return base / "omarchy-console/orientation"
+
+
+def wayland_env() -> dict[str, str]:
+    env = os.environ.copy()
+    runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = runtime
+    disp = env.get("WAYLAND_DISPLAY", "")
+    disp_path = Path(disp) if disp.startswith("/") else Path(runtime) / disp
+    if not disp or not disp_path.exists():
+        candidates = sorted(
+            (p for p in Path(runtime).glob("wayland-[0-9]*") if not p.name.endswith(".lock") and p.is_socket()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            env["WAYLAND_DISPLAY"] = candidates[0].name
+    return env
+
+
+def wlr_randr(*args: str) -> str:
+    binary = os.environ.get("WLR_RANDR_BIN", "wlr-randr")
+    res = subprocess.run([binary, *args], capture_output=True, text=True, timeout=5, env=wayland_env())
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip() or f"{binary} failed with code {res.returncode}"
+        raise RuntimeError(msg)
+    return res.stdout
+
+
+def query_outputs() -> list[dict]:
+    raw = wlr_randr("--json")
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise RuntimeError("Unexpected wlr-randr --json output")
+    return data
+
+
+def pick_output(outputs: list[dict]) -> dict:
+    preferred = os.environ.get("ORIENT_OUTPUT")
+    enabled = [o for o in outputs if o.get("enabled", True)]
+    pool = enabled or outputs
+    if preferred:
+        for out in pool:
+            if out.get("name") == preferred:
+                return out
+        raise RuntimeError(f"Requested output not found: {preferred}")
+    for out in pool:
+        name = out.get("name", "")
+        if name.startswith(("eDP-", "DSI-", "LVDS-")):
+            return out
+    if len(pool) == 1:
+        return pool[0]
+    if pool:
+        return pool[0]
+    raise RuntimeError("No display outputs reported by wlr-randr")
+
+
+def current_mode(output: dict) -> str:
+    for mode in output.get("modes", []):
+        if mode.get("current"):
+            return f"{mode.get('width')}x{mode.get('height')}"
+    return "unknown"
+
+
+def default_transform(output: dict) -> str:
+    """Default to landscape (90) on tablets, portrait (normal) on phones."""
+    mode = next((m for m in output.get("modes", []) if m.get("current")), None)
+    scale = output.get("scale") or 1
+    if mode and scale > 0 and min(mode["width"], mode["height"]) / scale < 480:
+        return "normal"
+    return DEFAULT_TRANSFORM
+
+
+def read_saved_transform(output: dict | None = None) -> str:
+    path = state_file()
+    try:
+        val = path.read_text().strip()
+        if val in CYCLE:
+            return val
+    except OSError:
+        pass
+    return default_transform(output) if output is not None else DEFAULT_TRANSFORM
+
+
+def save_transform(transform: str) -> None:
+    path = state_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(transform + "\n")
+    tmp.replace(path)
+
+
+def resolve_target(arg: str, current: str) -> str:
+    key = arg.lower()
+    if key in ALIASES:
+        return ALIASES[key]
+    idx = CYCLE.index(current) if current in CYCLE else 0
+    if key in ("next", "cw"):
+        return CYCLE[(idx + 1) % 4]
+    if key in ("prev", "ccw"):
+        return CYCLE[(idx - 1) % 4]
+    if key == "flip":
+        return CYCLE[(idx + 2) % 4]
+    raise ValueError(f"Unknown orientation: {arg}")
+
+
+def refit_keyboard() -> None:
+    if os.environ.get("ORIENT_NO_REFIT") == "1":
+        return
+    kbd_bin = Path(__file__).resolve().with_name("kbd")
+    if not kbd_bin.is_file():
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, str(kbd_bin), "refit", "--delay", "0.3"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=wayland_env(),
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def apply_transform(output_name: str, transform: str, persist: bool = True, refit: bool = True) -> None:
+    wlr_randr("--output", output_name, "--transform", transform)
+    if persist:
+        save_transform(transform)
+    if refit:
+        refit_keyboard()
+
+
+def apply_scale(output_name: str, raw_scale: str) -> float:
+    try:
+        val = float(raw_scale)
+    except ValueError as exc:
+        raise ValueError(f"Invalid scale: {raw_scale}") from exc
+    if not (1.0 <= val <= 4.0):
+        raise ValueError("Scale must be between 1.0 and 4.0")
+    formatted = f"{val:g}"
+    wlr_randr("--output", output_name, "--scale", formatted)
+    return val
+
+
+def print_status(output: dict) -> None:
+    name = output.get("name", "unknown")
+    transform = output.get("transform", "normal")
+    scale = output.get("scale", 1)
+    mode = current_mode(output)
+    desc = FRIENDLY.get(transform, transform)
+    print(f"output:    {name}")
+    print(f"mode:      {mode}")
+    print(f"orientation: {desc}")
+    print(f"scale:     {scale}")
+
+
+def interactive_menu() -> int:
+    while True:
+        output = pick_output(query_outputs())
+        name = output["name"]
+        current = output.get("transform", "normal")
+        scale = output.get("scale", 1)
+        print(f"\nDisplay: {name} | Current: {FRIENDLY.get(current, current)} | Scale: {scale}")
+        print("  1) landscape (90)")
+        print("  2) landscape-flipped (270)")
+        print("  3) portrait (normal / 0)")
+        print("  4) portrait-flipped (180)")
+        print("  5) rotate clockwise (+90)")
+        print("  6) rotate counter-clockwise (-90)")
+        print("  7) set scale")
+        print("  q) quit")
+        try:
+            choice = input("orient> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice in ("q", "quit", ""):
+            return 0
+        mapping = {"1": "90", "2": "270", "3": "normal", "4": "180", "5": "cw", "6": "ccw"}
+        if choice in mapping:
+            target = resolve_target(mapping[choice], current)
+            apply_transform(name, target)
+            print(f"Set {name} -> {FRIENDLY.get(target, target)}")
+        elif choice == "7":
+            try:
+                raw = input("scale (1.0-4.0)> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            if raw:
+                try:
+                    val = apply_scale(name, raw)
+                    print(f"Set {name} scale -> {val:g}")
+                except ValueError as err:
+                    print(f"Error: {err}")
+        else:
+            print("Invalid choice.")
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return interactive_menu()
+    cmd = argv[0].lower()
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+
+    outputs = query_outputs()
+    output = pick_output(outputs)
+    name = output["name"]
+    current = output.get("transform", "normal")
+
+    if cmd == "status":
+        print_status(output)
+        return 0
+    if cmd == "--apply":
+        target = read_saved_transform(output)
+        apply_transform(name, target, persist=True, refit=False)
+        print(f"{name}: {FRIENDLY.get(target, target)}")
+        return 0
+    if cmd == "scale":
+        if len(argv) == 1:
+            print(output.get("scale", 1))
+            return 0
+        if len(argv) != 2:
+            print("Usage: orient scale <1.0..4.0>", file=sys.stderr)
+            return 2
+        val = apply_scale(name, argv[1])
+        print(f"{name}: scale {val:g}")
+        return 0
+    if len(argv) == 1:
+        target = resolve_target(cmd, current)
+        apply_transform(name, target, persist=True)
+        print(f"{name}: {FRIENDLY.get(target, target)}")
+        return 0
+
+    print("Usage: orient [status|landscape|portrait|0|90|180|270|cw|ccw|flip|scale <n>|--apply]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (RuntimeError, ValueError) as exc:
+        print(f"orient: {exc}", file=sys.stderr)
+        sys.exit(1)
